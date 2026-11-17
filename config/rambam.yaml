@@ -3,15 +3,15 @@
 # while a FILL_ME is left or a column is not in the file.
 # Run: set HOSPITAL_CONFIG: rambam in config/config.yaml, then python src/main.py
 DATA_PATH: FILL_ME                 # the notes CSV, e.g. data/rambam_notes.csv
-COLUMNS_TO_DEIDENTIFY: [FILL_ME]   # the free-text column(s), e.g. ["note_text"]
+COLUMNS_TO_DEIDENTIFY: [Result]   # the free-text column(s), e.g. ["note_text"]
 
 NAME_LISTS: true
 SAFE_TEXT_MATCHING: true
 REGEX_BACKSTOP: true
 DATE_MODE: visit_offset
-VISIT_DATE_COLUMN: FILL_ME        # real visit date of each row; text dates become days from it; this column stays real
+VISIT_DATE_COLUMN: "eventDate תאריך שעה"        # real visit date of each row; text dates become days from it; this column stays real
 VISIT_DATE_FORMAT: null           # e.g. "%d/%m/%Y"; null = day first (ISO also read)
-BIRTHDATE_COLUMN: FILL_ME         # becomes age_at_visit (top-coded at 90) in the shareable file; write null if there is none
+BIRTHDATE_COLUMN: null         # becomes age_at_visit (top-coded at 90) in the shareable file; write null if there is none
 BIRTHDATE_FORMAT: null
 AGE_COLUMNS: []                   # structured age columns, top-coded at 90 in the shareable file
 FLAGS_COLUMN: true
@@ -20,7 +20,8 @@ REUSE_EXTRACTIONS: null    # a <input>_extractions.jsonl = skip the model, only 
 RETRY_FAILED: false        # with REUSE_EXTRACTIONS: failed rows go to the model again (run on a copy of the input in a new folder)
 # Only these columns go into <input>_shareable.csv: the patient ID column, the visit-date column, and for each
 # text column <column>_deidentified and <column>_deid_flags. Raw text and birthdate columns are refused.
-SHARE_COLUMNS: [FILL_ME]
+# []: only <input>_deidentified_final.csv (holds the raw text)
+SHARE_COLUMNS: []
 
 # Hospital machine: Ollama with Gemma-4-26B-A4B (Q3).
 # Inference backend: "vllm" (Linux servers, MODEL_PATH) or "ollama" (e.g. the Windows hospital machine, OLLAMA_CONFIG)
