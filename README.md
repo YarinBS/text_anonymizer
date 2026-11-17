@@ -22,17 +22,18 @@ What is removed, what is kept and what risks remain, for reviewers of the output
 
 ## How the pipeline works
 
-For every configured text column, `src/main.py`:
+`src/main.py`:
 
-1. **Selects the records:** cells that contain at least one letter. Other cells get an empty output.
-2. **Extracts** the PII of each note with the model. The answer must follow a JSON schema (`MedicalInformation` in `src/utils.py`) in which every key is required. A note whose prompt is too long, or whose answer is cut off or is not valid JSON, counts as failed.
-3. **Replaces** what was found, in this order:
+1. **Selects the records** of every configured text column: cells that contain at least one letter. Other cells get an empty output.
+2. **Extracts** the PII of each note with the model, for all columns first. The answer must follow a JSON schema (`MedicalInformation` in `src/utils.py`) in which every key is required. A note whose prompt is too long, or whose answer is cut off or is not valid JSON, counts as failed.
+3. **Counts words over the whole input** (only with `REGEX_BACKSTOP`): the common words and the doctor-name words used by the doctor-title rule (`build_name_stats` in `src/redaction.py`). The counts stay in memory; they are never written.
+4. **Replaces** what was found, in this order:
    - dates (only with `DATE_MODE: visit_offset`);
    - the model's values: names, IDs, ages, places;
    - the regex backstop (only with `REGEX_BACKSTOP`).
 
    A failed note becomes `[ANONYMIZATION_ERROR]`, with no text kept.
-4. **Writes** the output files (see Outputs).
+5. **Writes** the output files (see Outputs).
 
 The prompt (`get_system_prompt`) gives the model the PII categories, few-shot examples, an ophthalmology glossary (terms that are *not* PII), and the rule that every value must be an exact copy from the text. That rule matters, because replacement looks for that exact text.
 
@@ -55,10 +56,10 @@ A run reads `config/config.yaml`, then the hospital file it names in `HOSPITAL_C
 | Switch | Effect |
 |---|---|
 | `NAME_LISTS` | `patient_name` and `doctor_name` return every form of the name (lists), not one string. |
-| `SAFE_TEXT_MATCHING` | Longest value first. Never edits inside a placeholder. Names of 3 letters or less must stand as a whole word, and Hebrew prefixes (ו ב כ ל מ ש ה) are kept; if that finds nothing, plain matching is used. Longer values tolerate extra spaces and Latin letter case. |
-| `REGEX_BACKSTOP` | After the model: phones (Israeli, +972), emails, URLs, 8–9 digit numbers with a valid Israeli ID check digit, and "בן/בת/גיל/age + number". |
+| `SAFE_TEXT_MATCHING` | Longest value first. Never edits inside a placeholder or a protected phrase (`PROTECTED_PHRASES` in `src/redaction.py`, e.g. "מסתם אחמד", "פארה פוביאלי"). Names of 3 letters or less must stand as a whole word, and Hebrew prefixes (ו ב כ ל מ ש ה) are kept; if that finds nothing, plain matching is used. Longer values tolerate extra spaces and Latin letter case. Names and places that the model extracted but that are ordinary words are not replaced: a lone letter, or a value made only of `NEVER_REDACT` words (e.g. "שב'", "בריאה", "מזריק"), numbers and single letters. |
+| `REGEX_BACKSTOP` | After the model: phones (Israeli, +972), emails, URLs, 8–9 digit numbers with a valid Israeli ID check digit, and "בן/בת/גיל/age + number" (also with a decimal part, "בן 4.2"). A number followed by "." or "/" is still caught unless a digit follows. Then the doctor-title rule: the word after ד"ר, דר, פרופ', Dr. etc. (also with a prefix letter, e.g. לד"ר) is replaced unless it is a common word in this input (used ≥ 20 times, < 20% of them after a title); a surname prefix (בן, אבו, …) takes the next word too; a second word, or the word after `[REDACTED_DOCTOR_NAME]`, is replaced only if the model marked it as part of a doctor name in ≥ 2 notes. |
 | `DATE_MODE` | `keep` (dates stay), or `visit_offset`: every date found becomes its distance from the row's visit date. Full dates the model missed are caught by a pattern (d/m/y with one separator, ISO y-m-d, "d month y"). Two-part shapes such as 6/9 or 21/18 are touched only if the model marked them as dates, because they are usually visual acuity or eye pressure. Needs `VISIT_DATE_COLUMN`. |
-| `FLAGS_COLUMN` | Adds `<column>_deid_flags`, holding field names, never values: `unmatched:<field>` (a value not found in the text), `backstop:<pattern>`, `no_visit_date`, `anonymization_error`. |
+| `FLAGS_COLUMN` | Adds `<column>_deid_flags`, holding field names, never values: `unmatched:<field>` (a value not found in the text), `dropped:<field>` (a value skipped as an ordinary word), `backstop:<pattern>` (`phone`, `email`, `url`, `id`, `age`, `doctor`), `no_visit_date`, `anonymization_error`. |
 | `SAVE_EXTRACTIONS` | Writes the model's raw answers to `<input>_extractions.jsonl`, each with a SHA-256 hash of its note. |
 | `SHARE_COLUMNS` | Also writes `<input>_shareable.csv` with only these columns. |
 
@@ -104,6 +105,8 @@ python src/main.py   # settings: HOSPITAL_CONFIG in config/config.yaml, then DAT
 ```
 
 To re-apply replacement without the model, set `REUSE_EXTRACTIONS: <input>_extractions.jsonl` in the hospital file (set it back to `null` afterwards; the run logs it at the start). It uses the saved model answers. A row whose text changed since then (different hash) counts as failed, so a reordered file cannot pair a note with another note's answer. With it, a change to the replacement rules needs no model run.
+
+With `RETRY_FAILED: true` as well, only the failed rows among the reused answers go to the model again (for example with a larger `num_ctx` after a prompt was too long). Run it on a copy of the input in a new folder: the merged answers are written to that folder's `<input>_extractions.jsonl`, and the run stops if that would overwrite the reused file.
 
 ### Running on the Rambam data
 
@@ -165,7 +168,7 @@ For every `*_deidentified` column it counts the cells that still contain:
 - a phone number, an email, a URL, or a valid Israeli ID;
 - an age phrase;
 - a full date (d/m/y or ISO);
-- a doctor title followed by a word;
+- a doctor title followed by a word that is not common in the file (the pipeline's own title pattern);
 - error rows, or broken placeholders.
 
 It prints counts only, so its output can be shared. Run it on every file before it is shared, and compare it with the `_deid_flags` column.

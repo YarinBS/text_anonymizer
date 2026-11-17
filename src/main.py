@@ -1,9 +1,11 @@
 """
 main.py
 
-Entry point of the de-identification pipeline. For every configured text column it:
-1. extracts the PII of each note with the model (or reuses saved extractions),
-2. replaces it (utils.deidentify_text), keeping the input row order,
+Entry point of the de-identification pipeline. It:
+1. extracts the PII of each note of every configured column with the model (or reuses saved
+   extractions; with RETRY_FAILED the failed rows among them go to the model again),
+2. counts words over the whole input for the doctor-title rule (redaction.build_name_stats, in memory),
+   then replaces the PII (utils.deidentify_text), keeping the input row order,
 3. writes <input>_deidentified_final.csv, and optionally the extractions (SAVE_EXTRACTIONS) and an
    allowlisted <input>_shareable.csv (SHARE_COLUMNS).
 
@@ -16,6 +18,7 @@ from pathlib import Path
 
 from config import config, load_config
 from logger import get_logger
+from redaction import build_name_stats
 from utils import (date_column,
                    deidentify_text,
                    extract_pii_from_text,
@@ -43,10 +46,16 @@ def main():
 
     reuse_path = config.get("REUSE_EXTRACTIONS")
     reused = load_extractions(Path(reuse_path)) if reuse_path else None
+    retry_failed = reused is not None and config.get("RETRY_FAILED", False)
+    extractions_path = data_path.with_name(f"{data_path.stem}_extractions.jsonl")
+    if retry_failed and config.get("SAVE_EXTRACTIONS", False) and extractions_path.resolve() == Path(reuse_path).resolve():
+        raise ValueError(f"RETRY_FAILED would overwrite the reused extractions {reuse_path}; "
+                         "run on an input in another folder (its extractions are written next to it)")
     model = None
     if reused is not None:
         # Said at the start, so a REUSE_EXTRACTIONS left set from an earlier run is noticed before the run ends.
-        logger.info(f"Reusing extractions from {reuse_path}; model not loaded")
+        logger.info(f"Reusing extractions from {reuse_path}"
+                    + ("; failed rows go to the model again (RETRY_FAILED)" if retry_failed else "; model not loaded"))
     else:
         model = load_model(model_path=config["MODEL_PATH"])
         logger.info("Model loaded successfully")
@@ -54,7 +63,10 @@ def main():
     visit_dates = date_column(df, config.get("VISIT_DATE_COLUMN"), config.get("VISIT_DATE_FORMAT"))
     birthdates = date_column(df, config.get("BIRTHDATE_COLUMN"), config.get("BIRTHDATE_FORMAT"))
     saved_extractions = []
+    retried_any = False
 
+    # 1. Extract (or reuse) every column first: the doctor-title rule needs counts over the whole file.
+    columns = {}
     for column_name in config["COLUMNS_TO_DEIDENTIFY"]:
         logger.info(f"Processing column: {column_name}")
         records = get_valid_text_records(df, column_name)
@@ -64,6 +76,17 @@ def main():
         if reused is not None:
             # A row without a saved extraction is treated as failed, never as "no PII".
             extracted_piis = [reused_extraction(reused, column_name, i, text) for i, text in zip(indices, data)]
+            retry = [k for k, pii in enumerate(extracted_piis) if "raw_response" in pii] if retry_failed else []
+            if retry:
+                logger.info(f"Sending {len(retry)} failed rows of {column_name!r} to the model again")
+                if model is None:
+                    model = load_model(model_path=config["MODEL_PATH"])
+                new = extract_pii_from_text(texts=[data[k] for k in retry], model=model, system_prompt=system_prompt)
+                if len(new) != len(retry):
+                    raise RuntimeError(f"Model returned {len(new)} results for {len(retry)} retried texts in column {column_name!r}")
+                for k, pii in zip(retry, new):
+                    extracted_piis[k] = pii
+                retried_any = True
         else:
             logger.info("Extracting PII from text...")
             extracted_piis = extract_pii_from_text(
@@ -82,13 +105,23 @@ def main():
         if failed:
             # Row indices only: the texts and the raw answers contain PII.
             logger.warning(f"{len(failed)} rows in {column_name!r} failed and were replaced by [ANONYMIZATION_ERROR]: rows {failed}")
+        columns[column_name] = (indices, data, extracted_piis)
 
-        logger.info("Removing PII from text...")
+    # 2. Counts over the whole input (in memory only; the doctor lexicon holds names).
+    name_stats = None
+    if config.get("REGEX_BACKSTOP", False):
+        name_stats = build_name_stats((text for _, data, _ in columns.values() for text in data),
+                                      (pii for _, _, piis in columns.values() for pii in piis))
+
+    # 3. Replace.
+    for column_name, (indices, data, extracted_piis) in columns.items():
+        logger.info(f"Removing PII from text in column: {column_name}")
         # vLLM preserves batch order; the length check above makes positional pairing safe.
         results = [
             deidentify_text(text, extracted_pii,
                             visit_date=None if visit_dates is None else visit_dates.loc[index],
-                            birthdate=None if birthdates is None else birthdates.loc[index])
+                            birthdate=None if birthdates is None else birthdates.loc[index],
+                            name_stats=name_stats)
             for index, text, extracted_pii in zip(indices, data, extracted_piis)
         ]
 
@@ -104,8 +137,7 @@ def main():
     output_path = data_path.with_name(f"{data_path.stem}_deidentified_final.csv")
     df.to_csv(output_path, index=False, encoding="utf-8")
 
-    if config.get("SAVE_EXTRACTIONS", False) and reused is None:
-        extractions_path = data_path.with_name(f"{data_path.stem}_extractions.jsonl")
+    if config.get("SAVE_EXTRACTIONS", False) and (reused is None or retried_any):
         save_extractions(extractions_path, saved_extractions)
         logger.info(f"Raw extractions (internal, contains PII): {extractions_path}")
 

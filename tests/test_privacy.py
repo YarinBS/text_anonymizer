@@ -177,11 +177,95 @@ def test_unmatched_value_is_flagged_by_field_name_only(rambam):
 # --- regex backstop ------------------------------------------------------------------------------
 
 def test_backstop_phones_emails_urls_ids_ages(rambam):
-    text = "call 050-1234567 or 04-8541111, a.b@x.co.il, www.x.org, ID 123456782, not 123456789, בת 94, בתאריך 12"
+    text = "call 050-1234567 or 04-5551234, a.b@x.co.il, www.x.org, ID 123456782, not 123456789, בת 94, בתאריך 12"
     out, flags = utils.deidentify_text(text, {})
     assert out == (f"call {PHONE} or {PHONE}, [REDACTED_EMAIL], [REDACTED_URL], ID {ID}, not 123456789, "
                    f"בת {AGE}, בתאריך 12")
     assert {"backstop:phone", "backstop:email", "backstop:url", "backstop:id", "backstop:age"} <= set(flags)
+
+
+def test_decimal_ages_and_sentence_end_phones_and_ids(rambam):
+    # Found on the HY notes: children's ages with a decimal part, and numbers followed by a full stop.
+    text = "בן 4.2 שנים, בת 6,5. טלפון 04-5551234. ת.ז. 123456782. VA 0.71, IOP 21/18."
+    out, flags = utils.deidentify_text(text, {})
+    assert out == f"בן {AGE} שנים, בת {AGE}. טלפון {PHONE}. ת.ז. {ID}. VA 0.71, IOP 21/18."
+    assert {"backstop:age", "backstop:phone", "backstop:id"} <= set(flags)
+    assert redaction.AGE_PHRASE.search("בן 4.2.2020") is None  # a date, not an age
+
+
+def test_doctor_title_rule_without_stats(rambam):
+    assert utils.remove_pii_from_text('נבדק ע"י ד"ר שמשון, פרופ אלמוני ופרופילקטי', {}) == (
+        f'נבדק ע"י ד"ר {DOC}, פרופ {DOC} ופרופילקטי')
+    # A second title is never taken as the first name's surname, so both names go.
+    assert utils.remove_pii_from_text('ד"ר שמשון ד"ר דלילה', {}) == f'ד"ר {DOC} ד"ר {DOC}'
+
+
+def test_doctor_title_with_prefix_letter_or_bare_dr(rambam):
+    stats = redaction.NameStats(common_words=frozenset({"עם", "לבד"}), doctor_lexicon=frozenset())
+    text = 'הופנה לד"ר שמשון ודר דלילה. המטופל דר עם בנו, דר לבד. פרופילקטי, הדרכה'
+    out, flags = utils.deidentify_text(text, {}, name_stats=stats)
+    assert out == f'הופנה לד"ר {DOC} ודר {DOC}. המטופל דר עם בנו, דר לבד. פרופילקטי, הדרכה'
+    assert "backstop:doctor" in flags
+
+
+def test_doctor_title_rule_uses_common_words_and_the_lexicon(rambam):
+    stats = redaction.NameStats(common_words=frozenset({"תכנית", "בדק"}), doctor_lexicon=frozenset({"פלוני"}))
+    pii = {"doctor_name": ['ד"ר יוסי']}
+    text = 'ד"ר תכנית להמשך. ד"ר בן אלמוני בדק. ד"ר יוסי פלוני בדק. ד"ר אלון פלוני. ד"ר אלון בדק'
+    out, _ = utils.deidentify_text(text, pii, name_stats=stats)
+    assert out == (f'ד"ר תכנית להמשך. ד"ר {DOC} {DOC} בדק. {DOC} {DOC} בדק. ד"ר {DOC} {DOC}. ד"ר {DOC} בדק')
+
+
+def test_name_stats_tell_a_frequent_surname_from_a_common_word():
+    texts = ["תכנית ביקורת"] * 30 + ['ד"ר שמשון בדק'] * 30
+    stats = redaction.build_name_stats(texts, [{"doctor_name": ['ד"ר שמשון']}] * 2 + [{"raw_response": ""}])
+    assert "תכנית" in stats.common_words and "שמשון" not in stats.common_words
+    assert stats.doctor_lexicon == frozenset({"שמשון"})
+
+
+def test_ordinary_words_extracted_as_names_are_kept(rambam):
+    pii = {"patient_name": ["בריאה"], "locations": ["6 שב'", "ח"], "other_mentioned_names": ["מזריק"]}
+    text = 'בת 21, בריאה. ביקורת בעוד 6 שב\' בבי"ח, מזריק לפי תור'
+    out, flags = utils.deidentify_text(text, pii)
+    assert out == f'בת {AGE}, בריאה. ביקורת בעוד 6 שב\' בבי"ח, מזריק לפי תור'
+    assert flags.count("dropped:locations") == 2 and "dropped:patient_name" in flags
+    assert not redaction.is_ordinary_value("12345") and not redaction.is_ordinary_value("04-5551234")  # still replaced
+
+
+def test_protected_phrase_keeps_a_device_name_but_not_the_patient(rambam):
+    pii = {"patient_name": ["אחמד"]}
+    out = utils.remove_pii_from_text("אחמד, אחרי השתלת מסתם אחמד, ממצא פארה פוביאלי", pii)
+    assert out == "[REDACTED_PATIENT_NAME], אחרי השתלת מסתם אחמד, ממצא פארה פוביאלי"
+
+
+def test_retry_failed_sends_only_failed_rows_and_saves_elsewhere(monkeypatch, tmp_path, rambam):
+    first, second = tmp_path / "v1", tmp_path / "v2"
+    first.mkdir(), second.mkdir()
+    notes = pd.DataFrame({"visit": ["2024-02-05"] * 2, "note": ["ד\"ר לוי בדק", "ד\"ר כהן בדק"]})
+    notes.to_csv(first / "notes.csv", index=False)
+    notes.to_csv(second / "notes.csv", index=False)
+    rows = [{"column": "note", "row": 0, "text_sha256": utils.text_hash(notes.note[0]), "extraction": {"doctor_name": ["ד\"ר לוי"]}},
+            {"column": "note", "row": 1, "text_sha256": utils.text_hash(notes.note[1]), "extraction": {"raw_response": ""}}]
+    utils.save_extractions(first / "notes_extractions.jsonl", rows)
+    cfg = {"DATA_PATH": str(second / "notes.csv"), "COLUMNS_TO_DEIDENTIFY": ["note"], "MODEL_PATH": "/tmp/m",
+           "BACKEND": "vllm", "VLLM_CONFIG": {}, "VISIT_DATE_COLUMN": "visit", "SAVE_EXTRACTIONS": True,
+           "REUSE_EXTRACTIONS": str(first / "notes_extractions.jsonl"), "RETRY_FAILED": True}
+    sent = []
+    monkeypatch.setattr(main, "config", cfg)
+    monkeypatch.setattr(main, "load_config", lambda: None)
+    monkeypatch.setattr(main, "load_model", lambda model_path: object())
+    monkeypatch.setattr(main, "extract_pii_from_text",
+                        lambda texts, **kwargs: sent.extend(texts) or [{"doctor_name": ["ד\"ר כהן"]}])
+    main.main()
+    assert sent == [notes.note[1]]
+    out = pd.read_csv(second / "notes_deidentified_final.csv")
+    assert out.note_deidentified.tolist() == [f"{DOC} בדק", f"{DOC} בדק"]
+    saved = [json.loads(line) for line in (second / "notes_extractions.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert saved[1]["extraction"] == {"doctor_name": ["ד\"ר כהן"]}
+
+    cfg["DATA_PATH"] = str(first / "notes.csv")  # would overwrite the file it reuses
+    with pytest.raises(ValueError, match="overwrite"):
+        main.main()
 
 
 # --- outputs -------------------------------------------------------------------------------------
@@ -299,7 +383,7 @@ def test_audit_counts_error_rows_and_no_false_doctor_alarm(tmp_path, capsys):
     audit.audit(str(path))
     import re
     lines = dict(m.groups() for m in re.finditer(r"^\s+(.+?)\s+(\d+) cells$", capsys.readouterr().out, re.M))
-    assert lines["error rows"] == "2" and lines["doctor title + word"] == "0"
+    assert lines["error rows"] == "2" and lines["doctor title + uncommon word"] == "0"
 
 
 def test_residual_counts_failed_rows_and_whole_number_ages():

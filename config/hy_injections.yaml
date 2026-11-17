@@ -10,6 +10,7 @@ DATE_MODE: keep            # dates stay in the text (the HY caption pipeline rea
 FLAGS_COLUMN: true         # add <column>_deid_flags (unmatched fields, backstop hits; no values)
 SAVE_EXTRACTIONS: true     # write <input>_extractions.jsonl (contains PII; internal), for REUSE_EXTRACTIONS
 REUSE_EXTRACTIONS: null    # a <input>_extractions.jsonl = skip the model, only re-apply replacement; set back to null after
+RETRY_FAILED: false        # with REUSE_EXTRACTIONS: failed rows go to the model again (run on a copy of the input in a new folder)
 SHARE_COLUMNS: []          # no shareable file for HY
 
 # Inference backend: "vllm" (Linux servers, MODEL_PATH) or "ollama" (e.g. the Windows hospital machine, OLLAMA_CONFIG)

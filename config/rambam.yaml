@@ -17,6 +17,7 @@ AGE_COLUMNS: []                   # structured age columns, top-coded at 90 in t
 FLAGS_COLUMN: true
 SAVE_EXTRACTIONS: true
 REUSE_EXTRACTIONS: null    # a <input>_extractions.jsonl = skip the model, only re-apply replacement; set back to null after
+RETRY_FAILED: false        # with REUSE_EXTRACTIONS: failed rows go to the model again (run on a copy of the input in a new folder)
 # Only these columns go into <input>_shareable.csv: the patient ID column, the visit-date column, and for each
 # text column <column>_deidentified and <column>_deid_flags. Raw text and birthdate columns are refused.
 SHARE_COLUMNS: [FILL_ME]

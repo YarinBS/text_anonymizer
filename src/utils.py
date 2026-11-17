@@ -19,13 +19,15 @@ from pydantic import BaseModel, Field
 from config import config
 from date_shift import shift_dates
 from logger import get_logger
-from redaction import age_pattern, apply_regex_backstop, replace_text_value, sub_outside_placeholders
+from redaction import age_pattern, apply_regex_backstop, is_ordinary_value, replace_text_value, sub_outside_placeholders
 
 
 logger = get_logger()
 
 # Dates are extracted but kept in the de-identified text on purpose (they are needed downstream).
 DATE_FIELDS = ("intervention_dates", "other_dates", "patient_date_of_birth")
+# Fields whose values may be ordinary words the model mistook for a name or place (redaction.is_ordinary_value).
+NAME_FIELDS = ("patient_name", "doctor_name", "other_mentioned_names", "locations")
 
 
 class MedicalInformation(BaseModel):
@@ -513,7 +515,8 @@ def _values(value) -> list:
     return [item for item in items if item is not None and str(item).strip()]
 
 
-def deidentify_text(text: str, extracted_pii: dict, skip_fields=DATE_FIELDS, visit_date=None, birthdate=None) -> tuple[str, list[str]]:
+def deidentify_text(text: str, extracted_pii: dict, skip_fields=DATE_FIELDS, visit_date=None, birthdate=None,
+                    name_stats=None) -> tuple[str, list[str]]:
     """
     remove_pii_from_text, plus flags: names of fields whose extracted value matched nothing, backstop hits
     and date problems (never the values themselves, so the flags column holds no PII).
@@ -523,6 +526,8 @@ def deidentify_text(text: str, extracted_pii: dict, skip_fields=DATE_FIELDS, vis
     the HY data stay reproducible. The switches (see config/rambam.yaml) add, in this order: date
     offsets, placeholder-safe matching of names, and the regex backstop. Dates go first because the LLM
     date spans are exact copies of the original text and must be matched before anything edits it.
+    With SAFE_TEXT_MATCHING, extracted names/places that are ordinary words are skipped (flag dropped:<field>).
+    name_stats (redaction.build_name_stats over the whole input file) tunes the backstop's doctor-title rule.
     """
     # A failed extraction cannot be trusted to have found the PII. The original text used to be written
     # after the marker, which put a whole un-redacted note into the _deidentified column.
@@ -541,6 +546,8 @@ def deidentify_text(text: str, extracted_pii: dict, skip_fields=DATE_FIELDS, vis
     safe = config.get("SAFE_TEXT_MATCHING", False)
     pairs = [(key, item) for key, value in extracted_pii.items() if key not in skip_fields for item in _values(value)]
     if safe:
+        flags += [f"dropped:{key}" for key, item in pairs if key in NAME_FIELDS and is_ordinary_value(item)]
+        pairs = [(key, item) for key, item in pairs if not (key in NAME_FIELDS and is_ordinary_value(item))]
         # Longest first, so "אבי כהן" is replaced before "כהן" and no half-name is left.
         pairs.sort(key=lambda pair: len(str(pair[1])), reverse=True)
 
@@ -560,7 +567,7 @@ def deidentify_text(text: str, extracted_pii: dict, skip_fields=DATE_FIELDS, vis
             flags.append(f"unmatched:{key}")
 
     if config.get("REGEX_BACKSTOP", False):
-        deidentified_text, backstop_flags = apply_regex_backstop(deidentified_text)
+        deidentified_text, backstop_flags = apply_regex_backstop(deidentified_text, name_stats)
         flags += backstop_flags
 
     return deidentified_text, flags
