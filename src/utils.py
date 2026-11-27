@@ -9,6 +9,8 @@ It also defines the schema for the extracted medical information using Pydantic 
 import hashlib
 import json
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional
@@ -376,12 +378,14 @@ def _truncated(reason: str) -> dict:
     return {"raw_response": "", "error": reason}
 
 
-def _extract_pii_ollama(texts: List[str], client, system_prompt: str) -> list[dict]:
+def _extract_pii_ollama(texts: List[str], client, system_prompt: str, on_result=None) -> list[dict]:
     """
     Extract PII with an Ollama server, enforcing the same JSON schema as the vLLM path.
 
     Requests are sent in parallel (NUM_PARALLEL) because Ollama handles one request per call;
     `map` keeps the results in input order. Thinking is turned off so the reply is the JSON only.
+    `on_result(position, extraction)` is called as soon as each note is done (in finishing order, not
+    input order), so the caller can save answers mid-run instead of losing them all on a stop.
     """
     import ollama
 
@@ -414,11 +418,31 @@ def _extract_pii_ollama(texts: List[str], client, system_prompt: str) -> list[di
             return _truncated("answer cut at num_predict")
         return _parse_response(response.message.content)
 
+    # Progress in the log every 50 notes (counts only, never text, so the log stays PII-free).
+    # Requests run in parallel threads, so the counter and on_result (which writes the checkpoint
+    # file) run under one lock.
+    done, lock, start = 0, threading.Lock(), time.time()
+
+    def _extract_and_count(position: int, text: str) -> dict:
+        nonlocal done
+        result = _extract_one(text)
+        with lock:
+            if on_result is not None:
+                on_result(position, result)
+            done += 1
+            if done % 50 == 0 or done == len(texts):
+                rate = done / (time.time() - start)
+                eta_min = (len(texts) - done) / rate / 60
+                logger.info(f"{done}/{len(texts)} notes ({done / len(texts):.0%}), "
+                            f"{rate:.2f} notes/s, ETA {eta_min:.0f} min")
+        return result
+
+    # On Ctrl+C, map's generator cancels the queued notes; only the NUM_PARALLEL running ones finish.
     with ThreadPoolExecutor(max_workers=ollama_config.get("NUM_PARALLEL", 1)) as executor:
-        return list(executor.map(_extract_one, texts))
+        return list(executor.map(_extract_and_count, range(len(texts)), texts))
 
 
-def extract_pii_from_text(texts: List[str], model, system_prompt: str) -> dict:
+def extract_pii_from_text(texts: List[str], model, system_prompt: str, on_result=None) -> dict:
     """
     Extract personally identifiable information (PII) from a list of clinical texts using the configured backend.
 
@@ -426,6 +450,8 @@ def extract_pii_from_text(texts: List[str], model, system_prompt: str) -> dict:
     - texts (List[str]): A list of clinical text entries from which to extract PII.
     - model: The loaded vLLM model instance, or an Ollama client (see load_model).
     - system_prompt (str): The system prompt string to be used as input for the model.
+    - on_result: Ollama only, called as on_result(position, extraction) when each note is done (used
+      for the checkpoint). vLLM ignores it: it answers the whole batch at once.
 
     Returns:
     - dict: A list of dictionaries containing the extracted PII for each text entry, following the schema defined in the MedicalInformation class.
@@ -434,7 +460,7 @@ def extract_pii_from_text(texts: List[str], model, system_prompt: str) -> dict:
     """
 
     if config.get("BACKEND", "vllm") == "ollama":
-        return _extract_pii_ollama(texts, model, system_prompt)
+        return _extract_pii_ollama(texts, model, system_prompt, on_result)
 
     from vllm import SamplingParams
     from vllm.sampling_params import StructuredOutputsParams
@@ -735,3 +761,66 @@ def reused_extraction(reused: dict, column: str, index, text: str) -> dict:
     if extraction is None or saved_hash != text_hash(text):
         return {"raw_response": ""}
     return extraction
+
+
+def checkpoint_meta(cfg: dict, system_prompt: str) -> dict:
+    """
+    What must stay the same for checkpointed answers to be reused: model tag, options and prompt.
+
+    A resume after any of these changed would mix answers of two setups in one output without anyone
+    noticing, so load_checkpoint refuses it. `cfg` is passed in (not the global) so tests control it.
+    """
+    meta = {"model": cfg["OLLAMA_CONFIG"]["MODEL"], "options": cfg["OLLAMA_CONFIG"].get("OPTIONS", {}),
+            "prompt_sha256": text_hash(system_prompt)}
+    return json.loads(json.dumps(meta, default=str))  # same form as after reading it back from the file
+
+
+def load_checkpoint(path: Path, meta: dict) -> dict:
+    """
+    The answers saved by an interrupted run, in the same shape as load_extractions.
+
+    The first line holds the meta of the run that wrote it; a different meta stops the run. A line that
+    is not valid JSON (the last one, cut by a hard stop) is skipped, so that note simply runs again.
+    """
+    saved, broken = {}, 0
+    with path.open(encoding="utf-8") as f:
+        for number, line in enumerate(f):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                if number == 0:  # the meta is flushed before any answer, so nothing after it can be trusted
+                    raise ValueError(f"The checkpoint {path} has no readable header; delete it to start over.")
+                broken += 1
+                continue
+            if number == 0:
+                # Checked even when the file holds no answers yet: a missing meta is not a match.
+                if row.get("meta") != meta:
+                    raise ValueError(f"The checkpoint {path} was written with another model, options or prompt. "
+                                     "Restore that setup to continue it, or delete the file to start over.")
+                continue
+            saved[(row["column"], str(row["row"]))] = (row["text_sha256"], row["extraction"])
+    if broken:
+        logger.warning(f"Skipped {broken} unreadable line(s) in the checkpoint; those notes run again")
+    return saved
+
+
+def open_checkpoint(path: Path, meta: dict):
+    """
+    Open the checkpoint for appending: (file, answers saved so far).
+
+    A new file gets the meta line first, flushed before any answer. An existing one is checked and
+    reused; if a hard stop cut its last line, a newline is added so the next answer starts on its own line.
+    """
+    if not path.exists() or path.stat().st_size == 0:  # empty: stopped before the meta line was written
+        f = path.open("w", encoding="utf-8")
+        f.write(json.dumps({"meta": meta}, ensure_ascii=False) + "\n")
+        f.flush()
+        return f, {}
+    saved = load_checkpoint(path, meta)
+    with path.open("rb") as f:
+        f.seek(-1, 2)
+        ends_with_newline = f.read(1) == b"\n"
+    f = path.open("a", encoding="utf-8")
+    if not ends_with_newline:
+        f.write("\n")
+    return f, saved

@@ -25,7 +25,7 @@ What is removed, what is kept and what risks remain, for reviewers of the output
 `src/main.py`:
 
 1. **Selects the records** of every configured text column: cells that contain at least one letter. Other cells get an empty output.
-2. **Extracts** the PII of each note with the model, for all columns first. The answer must follow a JSON schema (`MedicalInformation` in `src/utils.py`) in which every key is required. A note whose prompt is too long, or whose answer is cut off or is not valid JSON, counts as failed.
+2. **Extracts** the PII of each note with the model, for all columns first. The answer must follow a JSON schema (`MedicalInformation` in `src/utils.py`) in which every key is required. A note whose prompt is too long, or whose answer is cut off or is not valid JSON, counts as failed. With Ollama, each answer is saved as it arrives, so a stopped run can continue (see "Stop and continue" below).
 3. **Counts words over the whole input** (only with `REGEX_BACKSTOP`): the common words and the doctor-name words used by the doctor-title rule (`build_name_stats` in `src/redaction.py`). The counts stay in memory; they are never written.
 4. **Replaces** what was found, in this order:
    - dates (only with `DATE_MODE: visit_offset`);
@@ -61,7 +61,7 @@ A run reads `config/config.yaml`, then the hospital file it names in `HOSPITAL_C
 | `DATE_MODE` | `keep` (dates stay), or `visit_offset`: every date found becomes its distance from the row's visit date. Full dates the model missed are caught by a pattern (d/m/y with one separator, ISO y-m-d, "d month y"). Two-part shapes such as 6/9 or 21/18 are touched only if the model marked them as dates, because they are usually visual acuity or eye pressure. Needs `VISIT_DATE_COLUMN`. |
 | `FLAGS_COLUMN` | Adds `<column>_deid_flags`, holding field names, never values: `unmatched:<field>` (a value not found in the text), `dropped:<field>` (a value skipped as an ordinary word), `backstop:<pattern>` (`phone`, `email`, `url`, `id`, `age`, `doctor`), `no_visit_date`, `anonymization_error`. |
 | `SAVE_EXTRACTIONS` | Writes the model's raw answers to `<input>_extractions.jsonl`, each with a SHA-256 hash of its note. |
-| `SHARE_COLUMNS` | Also writes `<input>_shareable.csv` with only these columns. |
+| `SHARE_COLUMNS` | Also writes `<input>_shareable.csv` with only these columns (an empty list writes no such file). Columns the run creates (`<column>_deidentified`, `<column>_deid_flags`) may be listed. |
 
 Date rules (`visit_offset`): [DEIDENTIFICATION.md](DEIDENTIFICATION.md). Structured date columns without a configured format (`VISIT_DATE_FORMAT`, `BIRTHDATE_FORMAT`) are read day first, except ISO dates. A value that cannot be read stops the run.
 
@@ -78,13 +78,13 @@ python -m pip install -r requirements.txt   # on Windows/Ollama: everything exce
 
 ## Configuration
 
-Set the model path in `.env` (template: `.env.example`) or in the environment:
+With Ollama (both shipped hospital files), the model is the tag in `OLLAMA_CONFIG.MODEL`: `gemma4-26b-a4b-q3` in `rambam.yaml`, `gemma4-12b-q8` in `hy_injections.yaml`. Only vLLM needs a model path, in `.env` (template: `.env.example`) or in the environment:
 
 ```dotenv
-MODEL_PATH=/path/to/Llama-3.3-70B-Instruct
+MODEL_PATH=/path/to/hf-model   # vLLM only: a Hugging Face safetensors model
 ```
 
-In the config file (start from one of the two in `config/`):
+In the hospital file (`config/rambam.yaml` or `config/hy_injections.yaml`):
 - `DATA_PATH`: the input CSV or TXT file (relative paths start at the repository root);
 - `COLUMNS_TO_DEIDENTIFY`: the text columns (TXT input: exactly one name);
 - `BACKEND`: `vllm` (with `VLLM_CONFIG`) or `ollama` (with `OLLAMA_CONFIG`);
@@ -95,7 +95,7 @@ In the config file (start from one of the two in `config/`):
 - Notes whose prompt plus `max_tokens` exceeds `max_model_len` are not sent; they count as failed.
 
 **Ollama:**
-- The model tag goes in `OLLAMA_CONFIG.MODEL`, and the server should run with `OLLAMA_NUM_PARALLEL` equal to `NUM_PARALLEL`.
+- The model tag goes in `OLLAMA_CONFIG.MODEL`, and the server should run with `OLLAMA_NUM_PARALLEL` equal to `NUM_PARALLEL`. On the Rambam 16 GB GPU both are `1` (more parallel slots do not fit in memory, see [EVALUATION.md](EVALUATION.md)).
 - Keep `num_ctx` at 8192 or more. The prompt alone is about 3,000 tokens, and Ollama silently cuts longer prompts. The check on the reported prompt length is only partial.
 
 ## Usage
@@ -111,19 +111,22 @@ With `RETRY_FAILED: true` as well, only the failed rows among the reused answers
 ### Running on the Rambam data
 
 1. Install as above (on Windows without `vllm`), and set up Ollama with the model `gemma4-26b-a4b-q3` ([EVALUATION.md](EVALUATION.md), section 1).
-2. Open `config/rambam.yaml` and replace every `FILL_ME`:
+2. Save the notes file as **CSV UTF-8** (Excel: "Save As" → "CSV UTF-8"). Another encoding stops the run at the start with a `UnicodeDecodeError`.
+3. In `config/rambam.yaml`, replace the one `FILL_ME`: `DATA_PATH`, the full path to the notes CSV. The other keys are already set:
 
-   | Key | What to write |
-   |---|---|
-   | `DATA_PATH` | the notes CSV, e.g. `data/rambam_notes.csv` |
-   | `COLUMNS_TO_DEIDENTIFY` | the free-text column(s), e.g. `["note_text"]` |
-   | `VISIT_DATE_COLUMN` | the column with each row's visit date (set `VISIT_DATE_FORMAT` if it is not day/month/year or ISO) |
-   | `BIRTHDATE_COLUMN` | the birthdate column, or `null` if there is none |
-   | `SHARE_COLUMNS` | the columns of the file that leaves the hospital: the patient ID column, the visit-date column, and `<text column>_deidentified` and `<text column>_deid_flags` for each text column |
+   | Key | Value | Change it if |
+   |---|---|---|
+   | `COLUMNS_TO_DEIDENTIFY` | `[Result]` | the text column has another name (names are case-sensitive) |
+   | `VISIT_DATE_COLUMN` | the visit-date column of the export | the column has another name. A time after the date is fine; text dates become days from this date. |
+   | `VISIT_DATE_FORMAT` | `null` (day first; ISO also read) | the dates are month first: set e.g. `"%m/%d/%Y %H:%M"`. With `null`, month-first dates are read wrongly and **without an error**. |
+   | `BIRTHDATE_COLUMN` | `null` | the file has a birthdate column: setting it also removes a written date of birth that the model missed |
+   | `SHARE_COLUMNS` | `[]`: no shareable file is written | you want a file that can leave the hospital (see Outputs) |
 
-   The run stops before loading the model if a `FILL_ME` is left, or if a column is not in the file.
-3. Check that `config/config.yaml` says `HOSPITAL_CONFIG: rambam`, then run `python src/main.py`.
-4. Check the output: `python scripts/audit_output.py <input>_shareable.csv`. Send only `<input>_shareable.csv` and the audit's printed counts. `<input>_deidentified_final.csv` and `<input>_extractions.jsonl` hold the original text and the PII: keep them on the hospital machine.
+   The run stops before loading the model if a `FILL_ME` is left or a column is not in the file, and right after loading it if a visit date cannot be read.
+4. Check that `config/config.yaml` says `HOSPITAL_CONFIG: rambam`, then run `python src/main.py`. The log shows progress every 50 notes, with an ETA.
+
+   **Stop and continue (Ollama only).** Each answer is saved to `<input>_extractions.partial.jsonl` as it arrives. Stop with Ctrl+C (tested on Linux), by closing the window, or by a reboot. Then run the same command again: it reuses the saved answers whose note text is unchanged and sends only the other notes, and the failed ones, to the model. The saved answers are reused unchanged, so the final files match an uninterrupted run that got the same answers (tested with a fake model; not yet tested on the Rambam server). Don't change the model, `OPTIONS` or the prompt between the two runs: the run stops if they differ (delete the file to start over). The file is deleted when the run finishes.
+5. Check the output: `python scripts/audit_output.py <input>_deidentified_final.csv`. Send only the audit's printed counts (no text). With `SHARE_COLUMNS: []`, every output file holds the original text (`_deidentified_final.csv`) or the PII (`_extractions.jsonl`): keep them all on the hospital machine.
 
 ### Outputs (written next to the input)
 
@@ -131,10 +134,11 @@ With `RETRY_FAILED: true` as well, only the failed rows among the reused answers
 |---|---|---|
 | `<input>_deidentified_final.csv` | every input column, in the same row order, plus `<column>_deidentified` (and `<column>_deid_flags`) | **no**: holds the original text |
 | `<input>_extractions.jsonl` | the model's answers (`SAVE_EXTRACTIONS`) | **no**: holds the PII |
+| `<input>_extractions.partial.jsonl` | Ollama only, while a run is not finished: the answers so far, to continue a stopped run | **no**: holds the PII |
 | `<input>_shareable.csv` | only `SHARE_COLUMNS`. Raw text and birthdate columns are refused; the birthdate becomes `age_at_visit` and `AGE_COLUMNS` are top-coded (every age ≥ 90 → 90). | after review and `audit_output.py` |
 | `logs/run_<time>.log` | progress and the row numbers of failed notes | no text |
 
-For TXT input, each non-empty line is one record. If the model returns a different number of results than records, the run stops before writing.
+For TXT input, each non-empty line is one record. If the model returns a different number of results than records, the run stops before writing. The final files are written only at the end of the run.
 
 ## Evaluation
 
@@ -181,9 +185,9 @@ CUDA_VISIBLE_DEVICES="" python -m pytest -q tests
 
 The tests use synthetic text only:
 - `tests/test_privacy.py`: the always-on rules, every switch, the date rules, the outputs, the audit, the residual metric;
-- `tests/test_pipeline.py`: input handling and row alignment;
+- `tests/test_pipeline.py`: input handling, row alignment, and stopping and continuing a run (checkpoint);
 - `tests/test_evaluation.py`: the evaluation code.
 
 ## Privacy
 
-Only process data you are authorized to use. Never commit input data, outputs, `.env`, or model paths; `.gitignore` excludes the usual output names. `_deidentified_final.csv` and `_extractions.jsonl` must never leave the secured machine.
+Only process data you are authorized to use. Never commit input data, outputs, `.env`, or model paths; `.gitignore` excludes the usual output names. `_deidentified_final.csv`, `_extractions.jsonl` and `_extractions.partial.jsonl` must never leave the secured machine.

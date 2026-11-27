@@ -8,18 +8,22 @@ Entry point of the de-identification pipeline. It:
    then replaces the PII (utils.deidentify_text), keeping the input row order,
 3. writes <input>_deidentified_final.csv, and optionally the extractions (SAVE_EXTRACTIONS) and an
    allowlisted <input>_shareable.csv (SHARE_COLUMNS).
+With Ollama, step 1 saves each answer to <input>_extractions.partial.jsonl as it arrives; a stopped run
+continues from it when started again, and the file is deleted once step 3 is done.
 
 Helpers live in utils.py; this file holds only the pipeline flow. See README.md for the switches.
 
 Usage: python src/main.py   (settings: config/config.yaml and the hospital file it names in HOSPITAL_CONFIG)
 """
 
+import json
 from pathlib import Path
 
 from config import config, load_config
 from logger import get_logger
 from redaction import build_name_stats
-from utils import (date_column,
+from utils import (checkpoint_meta,
+                   date_column,
                    deidentify_text,
                    extract_pii_from_text,
                    get_system_prompt,
@@ -27,6 +31,7 @@ from utils import (date_column,
                    load_extractions,
                    load_input,
                    load_model,
+                   open_checkpoint,
                    reused_extraction,
                    save_extractions,
                    text_hash,
@@ -60,6 +65,16 @@ def main():
         model = load_model(model_path=config["MODEL_PATH"])
         logger.info("Model loaded successfully")
     system_prompt = get_system_prompt()
+
+    # Ollama runs can take days on the hospital GPU: every answer is saved as it arrives, and a new run
+    # with the same input continues from there. vLLM answers in one batch, so it has nothing to resume.
+    checkpoint, checkpointed = None, {}
+    checkpoint_path = data_path.with_name(f"{data_path.stem}_extractions.partial.jsonl")
+    if reused is None and config.get("BACKEND", "vllm") == "ollama":
+        checkpoint, checkpointed = open_checkpoint(checkpoint_path, checkpoint_meta(config, system_prompt))
+        logger.info(f"Checkpoint (internal, contains PII): {checkpoint_path}"
+                    + (f"; resuming, {len(checkpointed)} notes already done" if checkpointed else ""))
+
     visit_dates = date_column(df, config.get("VISIT_DATE_COLUMN"), config.get("VISIT_DATE_FORMAT"))
     birthdates = date_column(df, config.get("BIRTHDATE_COLUMN"), config.get("BIRTHDATE_FORMAT"))
     saved_extractions = []
@@ -87,6 +102,26 @@ def main():
                 for k, pii in zip(retry, new):
                     extracted_piis[k] = pii
                 retried_any = True
+        elif checkpoint is not None:
+            # Notes saved by an interrupted run are reused when their text is unchanged (same hash check
+            # as REUSE_EXTRACTIONS); all others go to the model.
+            extracted_piis = [reused_extraction(checkpointed, column_name, i, text) for i, text in zip(indices, data)]
+            todo = [k for k, pii in enumerate(extracted_piis) if "raw_response" in pii]
+            logger.info(f"Extracting PII from text: {len(todo)} of {len(data)} notes to do")
+
+            def save(position, pii):
+                k = todo[position]
+                if "raw_response" not in pii:  # failed notes are not saved, so a resume sends them again
+                    checkpoint.write(json.dumps({"column": column_name, "row": indices[k], "text_sha256": text_hash(data[k]),
+                                                 "extraction": pii}, ensure_ascii=False, default=str) + "\n")
+                    checkpoint.flush()
+
+            new = extract_pii_from_text(texts=[data[k] for k in todo], model=model, system_prompt=system_prompt,
+                                        on_result=save)
+            if len(new) != len(todo):
+                raise RuntimeError(f"Model returned {len(new)} results for {len(todo)} texts in column {column_name!r}")
+            for k, pii in zip(todo, new):
+                extracted_piis[k] = pii
         else:
             logger.info("Extracting PII from text...")
             extracted_piis = extract_pii_from_text(
@@ -142,6 +177,10 @@ def main():
         logger.info(f"Raw extractions (internal, contains PII): {extractions_path}")
 
     write_shareable(df, data_path.with_name(f"{data_path.stem}_shareable.csv"), config)
+    if checkpoint is not None:
+        # Only after every output is written; it holds PII and is a copy of the final extractions.
+        checkpoint.close()
+        checkpoint_path.unlink()
     logger.info("Done!")
 
 

@@ -167,3 +167,112 @@ def test_unknown_or_missing_hospital_stops_the_run(tmp_path, config_module):
     write_configs(tmp_path, "MODEL_PATH: x\n", {})
     with pytest.raises(ValueError, match="HOSPITAL_CONFIG"):
         config_module.load_config()
+
+
+# --- Checkpoint and resume (Ollama path) -------------------------------------------------------------
+
+NOTES = ["alpha", "bravo", "charlie", "delta", "echo"]
+
+
+def run_ollama_main(monkeypatch, folder, fail=(), stop_at=None, model_tag="m"):
+    """
+    Run main on NOTES with a fake Ollama extraction; return the texts sent to the model.
+
+    `stop_at=n` raises KeyboardInterrupt when the n-th note of this run is sent (a Ctrl+C mid-run);
+    notes in `fail` come back as failed answers.
+    """
+    main = importlib.import_module("main")
+    input_path = folder / "input.csv"
+    if not input_path.exists():
+        pd.DataFrame({"text": NOTES}).to_csv(input_path, index=False)
+    monkeypatch.setattr(main, "load_config", lambda: None)
+    monkeypatch.setattr(main, "config", {
+        "DATA_PATH": str(input_path),
+        "COLUMNS_TO_DEIDENTIFY": ["text"],
+        "MODEL_PATH": None,  # config.py always sets it; Ollama does not use it
+        "BACKEND": "ollama",
+        "OLLAMA_CONFIG": {"MODEL": model_tag, "OPTIONS": {"num_ctx": 8192}},
+        "SAVE_EXTRACTIONS": True,
+    })
+    monkeypatch.setattr(main, "load_model", lambda model_path: object())
+    monkeypatch.setattr(main, "get_system_prompt", lambda: "prompt")
+    monkeypatch.setattr(main, "deidentify_text",
+                        lambda text, extracted, **kwargs: (f"{text}:{extracted.get('tag', 'ERROR')}", []))
+    sent = []
+
+    def fake_extract(texts, model, system_prompt, on_result=None):
+        results = []
+        for position, text in enumerate(texts):
+            sent.append(text)
+            if stop_at is not None and len(sent) == stop_at:
+                raise KeyboardInterrupt
+            result = {"raw_response": "bad"} if text in fail else {"tag": text.upper()}
+            on_result(position, result)
+            results.append(result)
+        return results
+
+    monkeypatch.setattr(main, "extract_pii_from_text", fake_extract)
+    main.main()
+    return sent
+
+
+def checkpoint_lines(folder):
+    return (folder / "input_extractions.partial.jsonl").read_text(encoding="utf-8").splitlines()
+
+
+def test_interrupted_run_resumes_and_matches_a_full_run(monkeypatch, tmp_path):
+    full, resumed = tmp_path / "full", tmp_path / "resumed"
+    full.mkdir(), resumed.mkdir()
+    assert run_ollama_main(monkeypatch, full) == NOTES
+
+    with pytest.raises(KeyboardInterrupt):
+        run_ollama_main(monkeypatch, resumed, stop_at=3)
+    assert len(checkpoint_lines(resumed)) == 1 + 2  # meta + the two finished notes
+    assert not (resumed / "input_deidentified_final.csv").exists()
+
+    assert run_ollama_main(monkeypatch, resumed) == NOTES[2:]  # only the unfinished notes
+    for name in ["input_deidentified_final.csv", "input_extractions.jsonl"]:
+        assert (full / name).read_text(encoding="utf-8") == (resumed / name).read_text(encoding="utf-8")
+    assert not (resumed / "input_extractions.partial.jsonl").exists()  # PII copy removed at the end
+
+
+def test_failed_note_is_not_checkpointed_and_runs_again(monkeypatch, tmp_path):
+    with pytest.raises(KeyboardInterrupt):
+        run_ollama_main(monkeypatch, tmp_path, fail={"bravo"}, stop_at=3)
+    assert len(checkpoint_lines(tmp_path)) == 1 + 1  # alpha only; failed bravo is not saved
+    assert run_ollama_main(monkeypatch, tmp_path) == NOTES[1:]
+
+
+def test_cut_last_line_is_skipped(monkeypatch, tmp_path):
+    with pytest.raises(KeyboardInterrupt):
+        run_ollama_main(monkeypatch, tmp_path, stop_at=3)
+    path = tmp_path / "input_extractions.partial.jsonl"
+    path.write_text(path.read_text(encoding="utf-8")[:-10], encoding="utf-8")  # a hard stop mid-write
+
+    assert run_ollama_main(monkeypatch, tmp_path) == NOTES[1:]
+    result = pd.read_csv(tmp_path / "input_deidentified_final.csv")
+    assert list(result["text_deidentified"]) == [f"{n}:{n.upper()}" for n in NOTES]
+
+
+def test_checkpoint_from_another_model_stops_the_run(monkeypatch, tmp_path):
+    with pytest.raises(KeyboardInterrupt):
+        run_ollama_main(monkeypatch, tmp_path, stop_at=3)
+    with pytest.raises(ValueError, match="another model"):
+        run_ollama_main(monkeypatch, tmp_path, model_tag="other")
+
+
+def test_ollama_reports_each_note_by_its_position(monkeypatch):
+    # on_result must name the position in `texts`: the caller maps it back to the row it saves.
+    utils = load_utils(monkeypatch)
+    import ollama
+
+    class FailingClient:
+        def chat(self, **kwargs):
+            raise ollama.ResponseError("down")
+
+    monkeypatch.setitem(utils.config, "OLLAMA_CONFIG", {"MODEL": "m", "NUM_PARALLEL": 3})
+    seen = []
+    results = utils._extract_pii_ollama(["a", "b", "c", "d"], FailingClient(), "prompt",
+                                        on_result=lambda position, pii: seen.append(position))
+    assert sorted(seen) == [0, 1, 2, 3]
+    assert len(results) == 4
