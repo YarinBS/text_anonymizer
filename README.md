@@ -24,7 +24,12 @@ What is removed, what is kept and what risks remain, for reviewers of the output
 
 `src/main.py`:
 
-1. **Selects the records** of every configured text column: cells that contain at least one letter. Other cells get an empty output.
+1. **Sorts the text cells** of every configured column (`split_text_cells` in `src/utils.py`; the log gives the counts):
+   - at most 1 character (spaces not counted): not sent to the model, copied to the output as it is (a design decision: one character alone is treated as not identifying);
+   - a letter, or no letter but 7-10 digits in total (most likely an ID or a phone number, e.g. `052-123-4567`): sent to the model;
+   - other number-only cells (e.g. `0.5`, `6/9`, a 12-digit `+972` phone): not sent to the model, but they go through the fixed rules of step 4 (dates, regex backstop), so test results are kept and dates, phones and valid IDs are still replaced. Without `DATE_MODE: visit_offset` and `REGEX_BACKSTOP` they are copied unchanged.
+
+   Non-text cells get an empty output. Each distinct text goes to the model once, and every copy of it gets that answer.
 2. **Extracts** the PII of each note with the model, for all columns first. The answer must follow a JSON schema (`MedicalInformation` in `src/utils.py`) in which every key is required. A note whose prompt is too long, or whose answer is cut off or is not valid JSON, counts as failed. With Ollama, each answer is saved as it arrives, so a stopped run can continue (see "Stop and continue" below).
 3. **Counts words over the whole input** (only with `REGEX_BACKSTOP`): the common words and the doctor-name words used by the doctor-title rule (`build_name_stats` in `src/redaction.py`). The counts stay in memory; they are never written.
 4. **Replaces** what was found, in this order:
@@ -97,6 +102,7 @@ In the hospital file (`config/rambam.yaml` or `config/hy_injections.yaml`):
 **Ollama:**
 - The model tag goes in `OLLAMA_CONFIG.MODEL`, and the server should run with `OLLAMA_NUM_PARALLEL` equal to `NUM_PARALLEL`. On the Rambam 16 GB GPU both are `1` (more parallel slots do not fit in memory, see [EVALUATION.md](EVALUATION.md)).
 - Keep `num_ctx` at 8192 or more. The prompt alone is about 3,000 tokens, and Ollama silently cuts longer prompts. The check on the reported prompt length is only partial.
+- Prompt caching is automatic (vLLM: `enable_prefix_caching`). The fixed system prompt comes first and the note last, so from the second note on only the note is processed again; keep that order when editing the prompt.
 
 ## Usage
 

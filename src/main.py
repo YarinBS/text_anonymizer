@@ -28,7 +28,7 @@ from utils import (checkpoint_meta,
                    deidentify_text,
                    extract_pii_from_text,
                    get_system_prompt,
-                   get_valid_text_records,
+                   split_text_cells,
                    load_extractions,
                    load_input,
                    load_model,
@@ -92,10 +92,10 @@ def main():
     retried_any = False
 
     # 1. Extract (or reuse) every column first: the doctor-title rule needs counts over the whole file.
-    columns = {}
+    columns, short_cells = {}, {}
     for column_name in config["COLUMNS_TO_DEIDENTIFY"]:
         logger.info(f"Processing column: {column_name}")
-        records = get_valid_text_records(df, column_name)
+        records, rules_only, short_cells[column_name] = split_text_cells(df, column_name)
         indices = [index for index, _ in records]
         data = [text for _, text in records]
 
@@ -157,6 +157,12 @@ def main():
                 f"input texts in column {column_name!r}"
             )
 
+        # Number-only cells kept from the model still pass the fixed rules: an empty extraction makes
+        # deidentify_text apply only the date rules and the regex backstop.
+        indices += [index for index, _ in rules_only]
+        data += [text for _, text in rules_only]
+        extracted_piis += [{} for _ in rules_only]
+
         failed = [index for index, pii in zip(indices, extracted_piis) if "raw_response" in pii]
         if failed:
             # Row indices only: the texts and the raw answers contain PII.
@@ -184,6 +190,9 @@ def main():
         deidentified_column = f"{column_name}_deidentified"
         df[deidentified_column] = ""
         df.loc[indices, deidentified_column] = [text for text, _ in results]
+        # A cell of at most 1 character is not sent to the model (it cannot identify anyone): kept as it is.
+        short = short_cells[column_name]
+        df.loc[short, deidentified_column] = df.loc[short, column_name]
         if config.get("FLAGS_COLUMN", False):
             df[f"{column_name}_deid_flags"] = ""
             df.loc[indices, f"{column_name}_deid_flags"] = [";".join(flags) for _, flags in results]

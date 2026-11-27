@@ -346,3 +346,97 @@ def test_failed_unload_is_logged_not_raised(monkeypatch):
 
     utils.unload_model(Client(), {"OLLAMA_CONFIG": {"MODEL": "m"}})
     assert calls == [{"model": "m", "keep_alive": 0}]
+
+
+# --- Speed: duplicates sent once, one-letter cells skipped ---------------------------------------------
+
+def test_each_distinct_text_is_sent_once(monkeypatch):
+    utils = load_utils(monkeypatch)
+    sent = []
+
+    def fake_backend(texts, model, system_prompt, on_result=None, stop_file=None):
+        sent.extend(texts)
+        answers = [{"tag": text} for text in texts]
+        for position, pii in enumerate(answers):
+            on_result(position, pii)
+        return answers
+
+    monkeypatch.setattr(utils, "_extract_unique", fake_backend)
+    seen = []
+    results = utils.extract_pii_from_text(["a", "b", "a"], None, "p", on_result=lambda p, pii: seen.append(p))
+
+    assert sent == ["a", "b"]
+    assert results == [{"tag": "a"}, {"tag": "b"}, {"tag": "a"}]
+    assert results[0] is not results[2]  # own dict per row
+    assert sorted(seen) == [0, 1, 2]  # every row still reaches the checkpoint
+
+
+def test_duplicate_notes_through_main_checkpoint_one_line_per_row(monkeypatch, tmp_path):
+    # Real dedupe wrapper, fake Ollama backend: the checkpoint and the output still cover every row.
+    main = importlib.import_module("main")
+    utils = importlib.import_module("utils")
+    input_path = tmp_path / "input.csv"
+    pd.DataFrame({"text": ["same note", "other note", "same note"]}).to_csv(input_path, index=False)
+    sent = []
+
+    def fake_backend(texts, model, system_prompt, on_result=None, stop_file=None):
+        sent.extend(texts)
+        answers = [{"tag": text.upper()} for text in texts]
+        for position, pii in enumerate(answers):
+            on_result(position, pii)
+        return answers
+
+    monkeypatch.setattr(utils, "_extract_unique", fake_backend)
+    monkeypatch.setattr(main, "load_config", lambda: None)
+    monkeypatch.setattr(main, "config", {
+        "DATA_PATH": str(input_path), "COLUMNS_TO_DEIDENTIFY": ["text"], "MODEL_PATH": None,
+        "BACKEND": "ollama", "OLLAMA_CONFIG": {"MODEL": "m", "OPTIONS": {}}, "SAVE_EXTRACTIONS": True,
+    })
+    monkeypatch.setattr(main, "load_model", lambda model_path: object())
+    monkeypatch.setattr(main, "get_system_prompt", lambda: "prompt")
+    monkeypatch.setattr(main, "deidentify_text", lambda text, extracted, **kwargs: (extracted["tag"], []))
+    main.main()
+
+    assert sent == ["same note", "other note"]
+    result = pd.read_csv(tmp_path / "input_deidentified_final.csv")
+    assert list(result["text_deidentified"]) == ["SAME NOTE", "OTHER NOTE", "SAME NOTE"]
+    extractions = (tmp_path / "input_extractions.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(extractions) == 3
+
+
+def test_cells_are_routed_by_length_letters_and_digit_count(monkeypatch, tmp_path):
+    main = importlib.import_module("main")
+    input_path = tmp_path / "input.csv"
+    cells = ["X", "  y ", "5", "ab", "052-123-4567", "123456789", "0.5", "6/9", "+972-52-1234567", "--"]
+    pd.DataFrame({"text": cells}).to_csv(input_path, index=False)
+    sent = []
+    monkeypatch.setattr(main, "load_config", lambda: None)
+    monkeypatch.setattr(main, "config", {
+        "DATA_PATH": str(input_path), "COLUMNS_TO_DEIDENTIFY": ["text"], "MODEL_PATH": "/tmp/test-model",
+        "BACKEND": "vllm", "VLLM_CONFIG": {},
+    })
+    monkeypatch.setattr(main, "load_model", lambda model_path: object())
+    monkeypatch.setattr(main, "get_system_prompt", lambda: "prompt")
+    monkeypatch.setattr(main, "extract_pii_from_text",
+                        lambda texts, **kwargs: sent.extend(texts) or [{"from": "model"}] * len(texts))
+    monkeypatch.setattr(main, "deidentify_text",
+                        lambda text, extracted, **kwargs: (f"{'model' if extracted else 'rules'}: {text}", []))
+    main.main()
+
+    # A letter, or no letter with 7-10 digits (ID or phone) -> model.
+    assert sent == ["ab", "052-123-4567", "123456789"]
+    result = pd.read_csv(tmp_path / "input_deidentified_final.csv", keep_default_na=False, dtype=str)
+    assert list(result["text_deidentified"]) == [
+        "X", "  y ", "5",                                   # at most 1 character: copied
+        "model: ab", "model: 052-123-4567", "model: 123456789",
+        "rules: 0.5", "rules: 6/9", "rules: +972-52-1234567", "rules: --",  # other numbers: rules only
+    ]
+
+
+def test_rules_only_pass_removes_a_long_phone_number(monkeypatch):
+    # A 12-digit +972 phone is not sent to the model; the regex backstop must still remove it.
+    utils = load_utils(monkeypatch)
+    monkeypatch.setitem(utils.config, "REGEX_BACKSTOP", True)
+    text, flags = utils.deidentify_text("+972-52-1234567", {})
+    assert "1234567" not in text
+    assert any(flag.startswith("backstop:phone") for flag in flags)

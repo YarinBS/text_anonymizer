@@ -6,6 +6,7 @@ extracting personally identifiable information (PII) from clinical texts, and re
 It also defines the schema for the extracted medical information using Pydantic models.
 """
 
+import copy
 import hashlib
 import json
 import re
@@ -111,18 +112,35 @@ def load_model(model_path: str):
     return model
 
 
-def is_valid_text(value) -> bool:
-    """Return whether a value is text worth sending to the model."""
-    return isinstance(value, str) and any(char.isalpha() for char in value)
+LETTER = r"[^\W\d_]"  # a Unicode letter (word character that is not a digit or "_")
+
+
+def split_text_cells(df: pd.DataFrame, column: str):
+    """
+    Sort the text cells of a column by how they are de-identified: (model records, rules-only records,
+    index of short cells). Records are ``(original_index, text)`` pairs; non-text cells are in none.
+
+    - At most 1 character (spaces not counted): copied to the output as it is; it cannot identify anyone.
+    - A letter, or no letter but 7-10 digits in total (most likely an ID or a phone number): the model.
+    - Other number-only cells (test results such as 0.5, 15, 6/9): kept, but through the fixed rules only
+      (dates, phones, valid IDs, emails), with no model call. Shorter or longer numbers are rarely IDs,
+      and the rules still catch the dates and +972 phones among them.
+    """
+    values = df[column]
+    texts = values[values.map(lambda value: isinstance(value, str))].astype(object)
+    short = texts.str.strip().str.len() <= 1
+    logger.info(f"found {short.sum()} texts with at most 1 character. processing the rest {len(texts) - short.sum()} texts...")
+    rest = texts[~short]
+    to_model = rest.str.contains(LETTER) | rest.str.count(r"\d").between(7, 10)
+    rules_only = rest[~to_model]
+    if len(rules_only):
+        logger.info(f"{len(rules_only)} number-only texts go through the fixed rules only (no model)")
+    return list(rest[to_model].items()), list(rules_only.items()), list(texts[short].index)
 
 
 def get_valid_text_records(df: pd.DataFrame, column: str) -> list[tuple[object, str]]:
-    """Return ``(original_index, text)`` pairs using the pipeline's text filter."""
-    return [
-        (index, value)
-        for index, value in df[column].items()
-        if is_valid_text(value)
-    ]
+    """Return the ``(original_index, text)`` pairs that go to the model (see split_text_cells)."""
+    return split_text_cells(df, column)[0]
 
 
 def load_data(data_path: str, column: str) -> List[str]:
@@ -458,7 +476,37 @@ def _extract_pii_ollama(texts: List[str], client, system_prompt: str, on_result=
     return results
 
 
-def extract_pii_from_text(texts: List[str], model, system_prompt: str, on_result=None, stop_file=None) -> dict:
+def extract_pii_from_text(texts: List[str], model, system_prompt: str, on_result=None, stop_file=None) -> list[dict]:
+    """
+    Send each distinct text to the model once, and give every copy that answer (in input order).
+
+    Clinical exports repeat texts (templates, "no change" notes); one model call per copy would cost
+    hours on the hospital GPU. `on_result` is still called once per input position, so the checkpoint
+    keeps one line per row. Each copy gets its own dict, so a change to one row's answer cannot leak
+    into another row.
+    """
+    where = {}  # text -> input positions, in first-seen order
+    for position, text in enumerate(texts):
+        where.setdefault(text, []).append(position)
+    unique = list(where)
+    if len(unique) < len(texts):
+        logger.info(f"{len(texts)} notes, {len(unique)} distinct: sending {len(unique)}")
+
+    def on_unique_result(unique_position, pii):
+        for position in where[unique[unique_position]]:
+            on_result(position, pii)
+
+    answers = _extract_unique(unique, model, system_prompt, on_unique_result if on_result else None, stop_file)
+    if len(answers) != len(unique):  # zip would silently pair texts with the wrong answers
+        raise RuntimeError(f"Model returned {len(answers)} results for {len(unique)} distinct texts")
+    results = [None] * len(texts)
+    for text, pii in zip(unique, answers):
+        for position in where[text]:
+            results[position] = copy.deepcopy(pii)
+    return results
+
+
+def _extract_unique(texts: List[str], model, system_prompt: str, on_result=None, stop_file=None) -> list[dict]:
     """
     Extract personally identifiable information (PII) from a list of clinical texts using the configured backend.
 
