@@ -378,7 +378,12 @@ def _truncated(reason: str) -> dict:
     return {"raw_response": "", "error": reason}
 
 
-def _extract_pii_ollama(texts: List[str], client, system_prompt: str, on_result=None) -> list[dict]:
+class StopRequested(Exception):
+    """The stop file was found: no more notes were sent. The answers so far are in the checkpoint."""
+
+
+def _extract_pii_ollama(texts: List[str], client, system_prompt: str, on_result=None,
+                        stop_file: Optional[Path] = None) -> list[dict]:
     """
     Extract PII with an Ollama server, enforcing the same JSON schema as the vLLM path.
 
@@ -386,6 +391,8 @@ def _extract_pii_ollama(texts: List[str], client, system_prompt: str, on_result=
     `map` keeps the results in input order. Thinking is turned off so the reply is the JSON only.
     `on_result(position, extraction)` is called as soon as each note is done (in finishing order, not
     input order), so the caller can save answers mid-run instead of losing them all on a stop.
+    If `stop_file` appears, notes not yet sent are skipped and StopRequested is raised once the notes
+    in progress are done: another Windows user cannot press Ctrl+C in this console, but can create a file.
     """
     import ollama
 
@@ -422,9 +429,15 @@ def _extract_pii_ollama(texts: List[str], client, system_prompt: str, on_result=
     # Requests run in parallel threads, so the counter and on_result (which writes the checkpoint
     # file) run under one lock.
     done, lock, start = 0, threading.Lock(), time.time()
+    # Set by the first thread that sees the stop file. The queued notes then return at once, and the stop
+    # stays final even if the file is deleted a moment later.
+    stop = threading.Event()
 
-    def _extract_and_count(position: int, text: str) -> dict:
+    def _extract_and_count(position: int, text: str) -> Optional[dict]:
         nonlocal done
+        if stop.is_set() or (stop_file is not None and stop_file.exists()):
+            stop.set()
+            return None  # not sent, not saved, not counted: a resume sends it
         result = _extract_one(text)
         with lock:
             if on_result is not None:
@@ -439,10 +452,13 @@ def _extract_pii_ollama(texts: List[str], client, system_prompt: str, on_result=
 
     # On Ctrl+C, map's generator cancels the queued notes; only the NUM_PARALLEL running ones finish.
     with ThreadPoolExecutor(max_workers=ollama_config.get("NUM_PARALLEL", 1)) as executor:
-        return list(executor.map(_extract_and_count, range(len(texts)), texts))
+        results = list(executor.map(_extract_and_count, range(len(texts)), texts))
+    if stop.is_set():
+        raise StopRequested
+    return results
 
 
-def extract_pii_from_text(texts: List[str], model, system_prompt: str, on_result=None) -> dict:
+def extract_pii_from_text(texts: List[str], model, system_prompt: str, on_result=None, stop_file=None) -> dict:
     """
     Extract personally identifiable information (PII) from a list of clinical texts using the configured backend.
 
@@ -452,6 +468,7 @@ def extract_pii_from_text(texts: List[str], model, system_prompt: str, on_result
     - system_prompt (str): The system prompt string to be used as input for the model.
     - on_result: Ollama only, called as on_result(position, extraction) when each note is done (used
       for the checkpoint). vLLM ignores it: it answers the whole batch at once.
+    - stop_file: Ollama only; if this file appears, raise StopRequested (see _extract_pii_ollama).
 
     Returns:
     - dict: A list of dictionaries containing the extracted PII for each text entry, following the schema defined in the MedicalInformation class.
@@ -460,7 +477,7 @@ def extract_pii_from_text(texts: List[str], model, system_prompt: str, on_result
     """
 
     if config.get("BACKEND", "vllm") == "ollama":
-        return _extract_pii_ollama(texts, model, system_prompt, on_result)
+        return _extract_pii_ollama(texts, model, system_prompt, on_result, stop_file)
 
     from vllm import SamplingParams
     from vllm.sampling_params import StructuredOutputsParams
@@ -824,3 +841,18 @@ def open_checkpoint(path: Path, meta: dict):
     if not ends_with_newline:
         f.write("\n")
     return f, saved
+
+
+def unload_model(client, cfg: dict) -> None:
+    """
+    Free the GPU memory now, as `ollama stop <model>` does, instead of after Ollama's 5 idle minutes.
+
+    Sent through the run's own client, so it reaches the configured HOST. A failure is only logged:
+    it is called after a stop, when every answer is already saved, and must not hide that clean stop.
+    """
+    model = cfg["OLLAMA_CONFIG"]["MODEL"]
+    try:
+        client.generate(model=model, keep_alive=0)
+        logger.info(f"Model {model} unloaded from memory")
+    except Exception as error:  # e.g. the server is down; its memory is then freed anyway
+        logger.warning(f"Could not unload model {model}: {error}")

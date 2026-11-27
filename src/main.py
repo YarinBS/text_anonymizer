@@ -9,7 +9,8 @@ Entry point of the de-identification pipeline. It:
 3. writes <input>_deidentified_final.csv, and optionally the extractions (SAVE_EXTRACTIONS) and an
    allowlisted <input>_shareable.csv (SHARE_COLUMNS).
 With Ollama, step 1 saves each answer to <input>_extractions.partial.jsonl as it arrives; a stopped run
-continues from it when started again, and the file is deleted once step 3 is done.
+continues from it when started again, and the file is deleted once step 3 is done. A STOP.txt next to
+the input's folder stops the run cleanly (see README, "Stop and continue").
 
 Helpers live in utils.py; this file holds only the pipeline flow. See README.md for the switches.
 
@@ -33,8 +34,10 @@ from utils import (checkpoint_meta,
                    load_model,
                    open_checkpoint,
                    reused_extraction,
+                   StopRequested,
                    save_extractions,
                    text_hash,
+                   unload_model,
                    validate_config,
                    write_shareable)
 
@@ -56,6 +59,14 @@ def main():
     if retry_failed and config.get("SAVE_EXTRACTIONS", False) and extractions_path.resolve() == Path(reuse_path).resolve():
         raise ValueError(f"RETRY_FAILED would overwrite the reused extractions {reuse_path}; "
                          "run on an input in another folder (its extractions are written next to it)")
+    # Another Windows user stops an Ollama run by creating STOP.txt next to the notes folder (she need not
+    # know which folder the run reads). The run never deletes it, so a left-over file must stop a new run
+    # here, with a clear message, rather than silently at its first note.
+    stop_file = data_path.resolve().parent.parent / "STOP.txt"
+    use_checkpoint = reused is None and config.get("BACKEND", "vllm") == "ollama"
+    if use_checkpoint and stop_file.exists():
+        raise RuntimeError(f"Delete {stop_file} to start the run")
+
     model = None
     if reused is not None:
         # Said at the start, so a REUSE_EXTRACTIONS left set from an earlier run is noticed before the run ends.
@@ -70,7 +81,7 @@ def main():
     # with the same input continues from there. vLLM answers in one batch, so it has nothing to resume.
     checkpoint, checkpointed = None, {}
     checkpoint_path = data_path.with_name(f"{data_path.stem}_extractions.partial.jsonl")
-    if reused is None and config.get("BACKEND", "vllm") == "ollama":
+    if use_checkpoint:
         checkpoint, checkpointed = open_checkpoint(checkpoint_path, checkpoint_meta(config, system_prompt))
         logger.info(f"Checkpoint (internal, contains PII): {checkpoint_path}"
                     + (f"; resuming, {len(checkpointed)} notes already done" if checkpointed else ""))
@@ -116,8 +127,18 @@ def main():
                                                  "extraction": pii}, ensure_ascii=False, default=str) + "\n")
                     checkpoint.flush()
 
-            new = extract_pii_from_text(texts=[data[k] for k in todo], model=model, system_prompt=system_prompt,
-                                        on_result=save)
+            try:
+                new = extract_pii_from_text(texts=[data[k] for k in todo], model=model, system_prompt=system_prompt,
+                                            on_result=save, stop_file=stop_file)
+            except StopRequested:
+                # Clean stop: answers so far are in the checkpoint; no final file is written, because the
+                # doctor-title counts need the whole input.
+                checkpoint.close()
+                saved = sum(1 for _ in checkpoint_path.open(encoding="utf-8")) - 1  # minus the meta line
+                unload_model(model, config)
+                logger.info(f"{stop_file} found: stopped; {saved} notes saved in {checkpoint_path}. "
+                            f"Delete {stop_file.name} and run again to continue.")
+                return
             if len(new) != len(todo):
                 raise RuntimeError(f"Model returned {len(new)} results for {len(todo)} texts in column {column_name!r}")
             for k, pii in zip(todo, new):

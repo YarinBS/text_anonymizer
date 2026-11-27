@@ -174,12 +174,13 @@ def test_unknown_or_missing_hospital_stops_the_run(tmp_path, config_module):
 NOTES = ["alpha", "bravo", "charlie", "delta", "echo"]
 
 
-def run_ollama_main(monkeypatch, folder, fail=(), stop_at=None, model_tag="m"):
+def run_ollama_main(monkeypatch, folder, fail=(), stop_at=None, model_tag="m", stop_file_after=None, unloads=None):
     """
     Run main on NOTES with a fake Ollama extraction; return the texts sent to the model.
 
     `stop_at=n` raises KeyboardInterrupt when the n-th note of this run is sent (a Ctrl+C mid-run);
-    notes in `fail` come back as failed answers.
+    notes in `fail` come back as failed answers; `stop_file_after=n` creates STOP.txt after n notes, and
+    the fake then behaves like _extract_pii_ollama (no more notes sent, StopRequested).
     """
     main = importlib.import_module("main")
     input_path = folder / "input.csv"
@@ -198,17 +199,22 @@ def run_ollama_main(monkeypatch, folder, fail=(), stop_at=None, model_tag="m"):
     monkeypatch.setattr(main, "get_system_prompt", lambda: "prompt")
     monkeypatch.setattr(main, "deidentify_text",
                         lambda text, extracted, **kwargs: (f"{text}:{extracted.get('tag', 'ERROR')}", []))
+    monkeypatch.setattr(main, "unload_model", lambda client, cfg: (unloads if unloads is not None else []).append(1))
     sent = []
 
-    def fake_extract(texts, model, system_prompt, on_result=None):
+    def fake_extract(texts, model, system_prompt, on_result=None, stop_file=None):
         results = []
         for position, text in enumerate(texts):
+            if stop_file is not None and stop_file.exists():
+                raise main.StopRequested
             sent.append(text)
             if stop_at is not None and len(sent) == stop_at:
                 raise KeyboardInterrupt
             result = {"raw_response": "bad"} if text in fail else {"tag": text.upper()}
             on_result(position, result)
             results.append(result)
+            if stop_file_after is not None and len(sent) == stop_file_after:
+                stop_file.write_text("", encoding="utf-8")  # the colleague creates the file
         return results
 
     monkeypatch.setattr(main, "extract_pii_from_text", fake_extract)
@@ -276,3 +282,67 @@ def test_ollama_reports_each_note_by_its_position(monkeypatch):
                                         on_result=lambda position, pii: seen.append(position))
     assert sorted(seen) == [0, 1, 2, 3]
     assert len(results) == 4
+
+
+def test_stop_file_stops_saves_and_unloads(monkeypatch, tmp_path):
+    texts = tmp_path / "texts"
+    texts.mkdir()
+    unloads = []
+    assert run_ollama_main(monkeypatch, texts, stop_file_after=2, unloads=unloads) == NOTES[:2]
+
+    assert len(checkpoint_lines(texts)) == 1 + 2  # both answers saved
+    assert not (texts / "input_deidentified_final.csv").exists()  # no half output
+    assert unloads == [1]
+    assert (tmp_path / "STOP.txt").exists()  # next to the notes folder, never deleted by the run
+
+
+def test_left_over_stop_file_blocks_start_then_resume_matches_full_run(monkeypatch, tmp_path):
+    texts, full = tmp_path / "texts", tmp_path / "other" / "full"
+    texts.mkdir(), full.mkdir(parents=True)
+    run_ollama_main(monkeypatch, texts, stop_file_after=2)
+
+    main = importlib.import_module("main")
+    loaded = []
+    with pytest.raises(RuntimeError, match="STOP.txt"):
+        monkeypatch.setattr(main, "load_model", lambda model_path: loaded.append(1))
+        main.main()
+    assert loaded == []  # stopped before the model was loaded
+
+    (tmp_path / "STOP.txt").unlink()
+    assert run_ollama_main(monkeypatch, texts) == NOTES[2:]
+    run_ollama_main(monkeypatch, full)
+    assert (texts / "input_deidentified_final.csv").read_text(encoding="utf-8") == \
+        (full / "input_deidentified_final.csv").read_text(encoding="utf-8")
+
+
+def test_ollama_sends_no_note_after_the_stop_file_appears(monkeypatch, tmp_path):
+    utils = load_utils(monkeypatch)
+    import ollama
+    stop_file = tmp_path / "STOP.txt"
+    sent = []
+
+    class Client:
+        def chat(self, messages, **kwargs):
+            sent.append(1)
+            if len(sent) == 2:
+                stop_file.write_text("", encoding="utf-8")
+            raise ollama.ResponseError("fake")  # any answer will do; this one needs no JSON
+
+    monkeypatch.setitem(utils.config, "OLLAMA_CONFIG", {"MODEL": "m", "NUM_PARALLEL": 1})
+    with pytest.raises(utils.StopRequested):
+        utils._extract_pii_ollama(["a", "b", "c", "d"], Client(), "prompt", stop_file=stop_file)
+    assert len(sent) == 2
+
+
+def test_failed_unload_is_logged_not_raised(monkeypatch):
+    # Called after a clean stop: every answer is saved, so a dead server must not turn it into a crash.
+    utils = load_utils(monkeypatch)
+    calls = []
+
+    class Client:
+        def generate(self, **kwargs):
+            calls.append(kwargs)
+            raise ConnectionError("server down")
+
+    utils.unload_model(Client(), {"OLLAMA_CONFIG": {"MODEL": "m"}})
+    assert calls == [{"model": "m", "keep_alive": 0}]
